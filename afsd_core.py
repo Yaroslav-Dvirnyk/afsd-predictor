@@ -400,6 +400,15 @@ TR = {
     "unit_kN": dict(uk="кН", ru="кН", en="kN"),
     "reg_slide": dict(uk="ковзання", ru="скольжение", en="sliding"),
     "reg_stick": dict(uk="залипання", ru="залипание", en="sticking"),
+    "reg_fitq": dict(uk="похибка апроксимації: RMSE %.1f °C, max %.1f °C",
+                     ru="ошибка аппроксимации: RMSE %.1f °C, max %.1f °C",
+                     en="fit error: RMSE %.1f °C, max %.1f °C"),
+    "reg_mixed": dict(uk="%d з %d дослідів у залипанні — план перетинає злам, "
+                         "регресія біля межі неточна; звузьте діапазон до одного режиму",
+                      ru="%d из %d опытов в залипании — план пересекает излом, "
+                         "регрессия у границы неточна; сузьте диапазон до одного режима",
+                      en="%d of %d runs sticking — the plan spans the kink and the fit "
+                         "is poor near it; narrow the ranges to one regime"),
     "flag_solidus": dict(uk="контакт біля солідусу — верхня межа моделі (потрібен η<1)",
                          ru="контакт у солидуса — верхняя граница модели (нужен η<1)",
                          en="contact at solidus — model upper bound (η<1 needed)"),
@@ -1151,20 +1160,53 @@ def c_to_k(t_c):
     return t_c + 273.15
 
 
+def _i0e(x):
+    """exp(-x)*I0(x) без переполнения: np.i0 до x=500, далее асимптотический
+    ряд Ганкеля (4 члена, относительная ошибка < 1e-12 при x > 500)."""
+    x = np.asarray(x, dtype=float)
+    big = x > 500.0
+    xs = np.where(big, 1.0, x)
+    xb = np.where(big, x, 1.0)
+    small = np.exp(-xs) * np.i0(xs)
+    asym = (1.0 + 1.0 / (8.0 * xb) + 9.0 / (128.0 * xb**2)
+            + 225.0 / (3072.0 * xb**3)) / np.sqrt(2.0 * math.pi * xb)
+    return np.where(big, asym, small)
+
+
+# узлы квадратуры для G(Pe): t = (π/2)·u³ сгущает узлы у s = 0, где при
+# больших Pe подынтегральная функция меняется на масштабе s ~ 2/Pe;
+# s = sin t по-прежнему снимает особенность 1/sqrt(1−s²) в s = 1.
+# Веса нормированы на точный интеграл π/2, поэтому G(0) = 1 тождественно.
+_GU = np.linspace(0.0, 1.0, 1025)
+_GS = np.sin(0.5 * math.pi * _GU**3)
+_GW = np.full(_GU.size, _GU[1] - _GU[0])
+_GW[0] *= 0.5
+_GW[-1] *= 0.5
+_GW = _GW * 1.5 * math.pi * _GU**2
+_GW *= (0.5 * math.pi) / _GW.sum()
+# асимптотика: G(Pe) -> B(1/4,1/2)/(π^{3/2}·sqrt(Pe)) = 0.94178/sqrt(Pe)
+G_ASYM_C = 0.9417755404437489
+
+
 def G_pe(Pe):
     """Скоростная поправка движущегося дискового источника (Розенталь),
        ИЗОТЕРМИЧЕСКОЕ распределение потока по диску (Carslaw & Jaeger §10.4):
        q(ρ) = Q / (2πR·sqrt(R²−ρ²)) — согласовано со стационарным пределом
        Q/(4kR) и кондуктансами стоков 4kR. Ревизия по R1-C6 (MTCOMM).
        G(Pe) = (2/π)·∫₀¹ exp(−(Pe/2)s)·I₀((Pe/2)s)/sqrt(1−s²) ds,  G(0)=1.
-       Подстановка s=sin(t) устраняет интегрируемую особенность в s=1.
+       v1.1.1: без обрезки при Pe = 60 — устойчивое exp(−x)I₀(x) и узлы,
+       сгущённые у s = 0; при Pe -> ∞ G -> 0.94178/sqrt(Pe) (проверено,
+       относительная ошибка < 2e-7 на 0 <= Pe <= 1e6).
        Pe — скаляр или массив; возвращает ту же форму."""
     Pe = np.asarray(Pe, dtype=float)
-    t = np.linspace(0.0, math.pi / 2.0, 256)
-    s = np.sin(t)
-    arg = (np.clip(Pe, 0.0, 60.0)[..., None] / 2.0) * s
-    integ = np.exp(-arg) * np.i0(arg)
-    return (2.0 / math.pi) * np.trapezoid(integ, t, axis=-1)
+    # на карте Pe зависит только от R и v, а не от ω: считаем ядро один раз
+    # на каждое различное значение (иначе сетка × 1025 узлов не влезает в память)
+    uq, inv = np.unique(np.maximum(Pe, 0.0).ravel(), return_inverse=True)
+    out = np.empty(uq.size)
+    for i0 in range(0, uq.size, 512):
+        arg = (uq[i0:i0 + 512, None] / 2.0) * _GS
+        out[i0:i0 + 512] = (2.0 / math.pi) * np.sum(_i0e(arg) * _GW, axis=-1)
+    return out[inv].reshape(Pe.shape)
 
 
 def _vbisect(func, lo, hi, iters=70):
@@ -1458,6 +1500,44 @@ def window_C(T_sol_C, lo=0.6, hi=0.9):
     return lo * Ts_K - 273.15, hi * Ts_K - 273.15
 
 
+def is_sticking(T, pe, R_mm):
+    """Ветвь контакта в решённой точке: True, если μp ≥ τ_y(T) (залипание).
+    Тот же критерий и тот же закон разупрочнения (до солидуса), что в
+    solve_Tpeak; нужен плану эксперимента, чтобы помечать строки."""
+    T = float(T)
+    ratio = max(0.0, (T - pe["T0"]) / (pe["T_solidus"] - pe["T0"]))
+    tau_y = pe["sigma_ref"] * 1e6 * max(0.0, 1.0 - ratio ** pe["m"]) / SQRT3
+    mu = pe.get("mu", 0.5)
+    if pe.get("use_mu_tdep") and pe.get("mu_tab"):
+        mu = float(interp_prop(pe["mu_tab"], mu, T))
+    p_contact = pe.get("F", 0.0) / (math.pi * max(float(R_mm) * 1e-3, 1e-9) ** 2)
+    return mu * p_contact >= tau_y * (1.0 - 1e-9)
+
+
+def fit_quality(T_plan, T_fit, stick):
+    """Остатки регрессии в точках плана: dict(rmse, maxabs, r2, n, n_stick).
+    План вычислительный, без шума, поэтому остаток — это чистая ошибка
+    формы полинома; большие значения появляются, когда план пересекает
+    переход скольжение/залипание (излом отклика)."""
+    T_plan = np.asarray(T_plan, float); T_fit = np.asarray(T_fit, float)
+    r = T_fit - T_plan
+    ss = float(np.sum((T_plan - T_plan.mean()) ** 2))
+    return dict(rmse=float(np.sqrt(np.mean(r ** 2))), maxabs=float(np.max(np.abs(r))),
+                r2=(1.0 - float(np.sum(r ** 2)) / ss) if ss > 0 else 1.0,
+                n=int(T_plan.size), n_stick=int(np.sum(stick)))
+
+
+def poly_eval(c0, lin, quad, inter, X):
+    """Значение квадратичного полинома (формат fit_regression) в точках X[n, N]."""
+    X = np.asarray(X, float); N = X.shape[1]
+    y = np.full(X.shape[0], float(c0))
+    for j in range(N):
+        y += lin[j] * X[:, j] + quad[j] * X[:, j] ** 2
+    for i, (a, b) in enumerate(itertools.combinations(range(N), 2)):
+        y += inter[i] * X[:, a] * X[:, b]
+    return y
+
+
 class ModelState:
     """Входные данные расчёта: поля, режим процесса, что варьируется.
 
@@ -1668,8 +1748,11 @@ class ModelState:
     def tau_at(self, T, p, Rc_mm=None):
         """Контактное касательное напряжение [МПа] при температуре T."""
         Tsol = p["T_solidus"]
-        sy = p["sigma_ref"] * max(0.0, 1.0 - ((float(T) - p["T0"]) /
-                                              (p["T_ref"] - p["T0"])) ** p["m"])
+        # тот же закон разупрочнения, что и в решателе (tauy_at в solve_Tpeak):
+        # отсчёт до солидуса. До v1.1.1 здесь стоял T_ref, и столбец τ плана
+        # для строк залипания показывал μp вместо фактического τ_y.
+        ratio = max(0.0, (float(T) - p["T0"]) / (Tsol - p["T0"]))
+        sy = p["sigma_ref"] * max(0.0, 1.0 - ratio ** p["m"])
         tau_y = sy / SQRT3
         if Rc_mm:
             p_contact = p.get("F", 0.0) / (math.pi * (float(Rc_mm) * 1e-3) ** 2) / 1e6
@@ -1729,8 +1812,23 @@ class ModelState:
         A = [np.ones_like(F[0])] + F + [F[j] * F[j] for j in range(N)]
         A += [F[a] * F[b] for a, b in pairs]
         c, *_ = np.linalg.lstsq(np.column_stack(A), T, rcond=None)
-        c = [round(float(v), 6) for v in c]
+        c = [float(f"{float(v):.6g}") for v in c]   # 6 значащих цифр (не 6 знаков после запятой: ω² терял точность)
         return (c[0], c[1:1 + N], c[1 + N:1 + 2 * N], c[1 + 2 * N:], order)
+
+    def regression_quality(self, fit=None):
+        """Ошибка регрессии в точках плана и число строк в залипании."""
+        fit = fit or self.fit_regression()
+        if not fit:
+            return None
+        p = self.params()
+        rows = self.matrix_rows()
+        X = np.array([r[2] for r in rows]); T = np.array([r[4] for r in rows])
+        stick = []
+        for r in rows:
+            vals = self.all_vals(dict(zip(fit[4], r[2])))
+            omega, R, H, pe = self.resolve(p, vals)
+            stick.append(is_sticking(r[4], pe, R))
+        return fit_quality(T, poly_eval(*fit[:4], X), stick)
 
     # ---------- проект ----------
     def to_dict(self):
@@ -1797,6 +1895,27 @@ class ModelState:
                 self.sub_same = False
 
 
+def uni_num(v):
+    """Число для текстовой строки интерфейса: 6 значащих цифр, порядок —
+    верхними индексами Unicode (5.01156×10⁻⁵ вместо 5.01156e-05)."""
+    t = "%.6g" % v
+    if "e" in t:
+        mant, ex = t.split("e")
+        sup = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
+        return "%s×10%s" % (mant, str(int(ex)).translate(sup))
+    return t
+
+
+def tex_num(v):
+    """Число для LaTeX/mathtext: 6 значащих цифр, порядок — как ×10^{n}
+    (формат %g давал «5e-05», что в статью не вставить)."""
+    t = "%.6g" % v
+    if "e" in t:
+        mant, ex = t.split("e")
+        return r"%s\times10^{%d}" % (mant, int(ex))
+    return t
+
+
 def poly_body(terms):
     """Правая часть уравнения в LaTeX/mathtext (без обрамления $…$)."""
     out, first = "", True
@@ -1804,7 +1923,7 @@ def poly_body(terms):
         if coef == 0:
             continue
         sign = "-" if coef < 0 else "+"
-        val = "%g" % abs(coef)
+        val = tex_num(abs(coef))
         body = (val + r"\," + sym) if sym else val
         if first:
             out += ("-" + body) if sign == "-" else body
@@ -1870,7 +1989,7 @@ def reduce_regression(fit, xaxis, yaxis, fixed):
                 cy += w * fixed.get(sa, 0.0)
         else:                                          # оба фиксированы
             c0r += w * fixed.get(sa, 0.0) * fixed.get(sb, 0.0)
-    rnd = lambda v: round(float(v), 6)
+    rnd = lambda v: float("%.6g" % float(v))
     c0r, cx, cy, cxx, cyy, cxy = map(rnd, (c0r, cx, cy, cxx, cyy, cxy))
     sx, sy = AX_MATH[xaxis], AX_MATH[yaxis]
     body = poly_body([(c0r, ""), (cx, sx), (cy, sy),
@@ -1893,7 +2012,7 @@ def poly_text(c0, lin, quad, inter, syms):
         if coef == 0:
             continue
         sign = "−" if coef < 0 else "+"
-        body = ("%g·%s" % (abs(coef), sym)) if sym else "%g" % abs(coef)
+        body = (uni_num(abs(coef)) + "·" + sym) if sym else uni_num(abs(coef))
         if first:
             out += ("−" + body) if sign == "−" else body
             first = False

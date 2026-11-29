@@ -1658,7 +1658,7 @@ class App(tk.Tk):
         A = [np.ones_like(F[0])] + F + [F[j] * F[j] for j in range(N)]
         A += [F[a] * F[b] for a, b in pairs]
         c, *_ = np.linalg.lstsq(np.column_stack(A), T, rcond=None)
-        c = [round(float(v), 6) for v in c]
+        c = [float(f"{float(v):.6g}") for v in c]   # 6 значащих цифр (не 6 знаков после запятой: ω² терял точность)
         lin = c[1:1 + N]
         quad = c[1 + N:1 + 2 * N]
         inter = c[1 + 2 * N:]
@@ -1693,7 +1693,7 @@ class App(tk.Tk):
             if coef == 0:
                 continue
             sign = "−" if coef < 0 else "+"
-            body = (f"{abs(coef):g}·{sym}") if sym else f"{abs(coef):g}"
+            body = (uni_num(abs(coef)) + "·" + sym) if sym else uni_num(abs(coef))
             if first:
                 out += ("−" + body) if sign == "−" else body
                 first = False
@@ -1725,10 +1725,33 @@ class App(tk.Tk):
             self._full_reg_latex = self._regression_latex(c0, lin, quad, inter, syms_l)
             units = "[ " + ";  ".join("%s: %s" % (self.UNI.get(s, s), self._unit(s))
                                       for s in order) + " ]"
+            if not (poly and self.input_mode == "H"):
+                units += self._fit_quality_text(fit)
         except Exception:
             text, units = self.t("need2range"), ""
         self.reg_units.config(text=units)
         self.reg_eq_var.set(text)
+
+    def _fit_quality_text(self, fit):
+        """Остатки регрессии в точках плана и предупреждение, если план
+        пересекает переход скольжение/залипание (v1.1.1)."""
+        try:
+            p = self._read_params()
+            rows = self._matrix_rows()
+            X = np.array([r[2] for r in rows]); T = np.array([r[4] for r in rows])
+            stick = []
+            for r in rows:
+                vals = self._all_vals(dict(zip(fit[4], r[2])))
+                omega, R, H, pe = self._resolve(p, vals)
+                stick.append(is_sticking(r[4], pe, R))
+            q = fit_quality(T, poly_eval(*fit[:4], X), stick)
+        except Exception as exc:                       # диагностика не критична
+            debug_print("[AFSD] fit quality skipped:", exc)
+            return ""
+        out = "   " + self.t("reg_fitq") % (q["rmse"], q["maxabs"])
+        if 0 < q["n_stick"] < q["n"]:
+            out += "   ⚠ " + self.t("reg_mixed") % (q["n_stick"], q["n"])
+        return out
 
     def export_matrix(self):
         rows = self._matrix_rows()
@@ -2124,7 +2147,7 @@ class App(tk.Tk):
             if coef == 0:
                 continue
             sign = "-" if coef < 0 else "+"
-            val = f"{abs(coef):g}"
+            val = tex_num(abs(coef))
             body = (val + r"\," + sym) if sym else val
             if first:
                 out += ("-" + body) if sign == "-" else body
@@ -2183,7 +2206,7 @@ class App(tk.Tk):
                 (cx, cy) = (cx + w * fv[sa], cy) if sb == xN else (cx, cy + w * fv[sa])
             else:                                     # оба фиксированы
                 c0r += w * fv[sa] * fv[sb]
-        r = lambda v: round(float(v), 6)
+        r = lambda v: float("%.6g" % float(v))
         c0r, cx, cy, cxx, cyy, cxy = map(r, (c0r, cx, cy, cxx, cyy, cxy))
         sx, sy = self.AX_MATH[xN], self.AX_MATH[yN]
         terms = [(c0r, ""), (cx, sx), (cy, sy),

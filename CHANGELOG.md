@@ -3,6 +3,47 @@
 All notable changes to AFSD Predictor are documented here.
 The project follows [Semantic Versioning](https://semver.org/).
 
+## v1.1.1 — 2026-12
+
+### Physics
+
+- **No cut-off of the moving-source correction at large Péclet numbers.**
+  Up to v1.1.0 `G(Pe)` held `Pe` at 60 (`G = 0.121`) because `exp(x)` in
+  `I₀(x)` overflows; above that value the correction was frozen. It is now
+  evaluated with a stable `exp(−x)·I₀(x)` (Hankel series for `x > 500`) on
+  quadrature nodes `t = (π/2)·u³` clustered at `s = 0`, where the integrand
+  changes on the scale `s ~ 2/Pe`. The quadrature weights are normalised to
+  the exact integral, so `G(0) = 1` still holds identically. Checked against
+  adaptive quadrature: relative error below `2·10⁻⁷` for `0 ≤ Pe ≤ 10⁶`.
+  For `Pe → ∞` the correction follows the asymptote
+  `G → B(1/4, 1/2) / (π^{3/2}·√Pe) = 0.9418/√Pe`.
+  Results with `Pe ≤ 60`, i.e. all practical deposition conditions, change by
+  less than `10⁻⁴` relative. The kernel is evaluated once per distinct `Pe`
+  value, so a map costs no more memory than before.
+
+### Design of experiments
+
+- **Regression error is reported.** Under the fitted equation the program now
+  shows the RMSE and the largest absolute residual over the plan points.
+  The plan is a computed one, without noise, so the residual is purely the
+  error of the quadratic form.
+- **Warning when the plan spans the sliding–sticking transition.** Each plan
+  run is classified by the same contact criterion as the solver; if the plan
+  contains both regimes, a warning advises narrowing the ranges to one
+  regime, because the response has a kink there that a quadratic cannot
+  follow.
+- Regression coefficients are kept to six *significant* figures (they were
+  rounded to six decimals, which cut the `ω²` coefficient to one digit), and
+  small coefficients are written as `a\times10^{n}` in the LaTeX output
+  instead of `5e-05`.
+
+### Fixed
+
+- Qt interface: the traction column of the design matrix used the reference
+  temperature instead of the solidus in the softening law, so sticking runs
+  showed `μp` instead of the yield shear actually reached. It now uses the
+  solver's own law. The Tk interface was not affected.
+
 ## v1.1.0 — 2026-08-17
 
 ### Physics

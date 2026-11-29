@@ -22,7 +22,7 @@ keywords:
   - processing map
   - solid-state additive manufacturing
 license: MIT
-version: "1.1.0"
+version: "1.1.1"
 date-released: "2026-08-17"
 # Only the concept DOI is listed here. A version DOI must never be carried
 # over from a previous release: tools read the YAML, not the comments, and
